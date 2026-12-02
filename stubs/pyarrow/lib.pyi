@@ -15,6 +15,9 @@ class Field:
     name: str
     type: DataType
 
+    def with_type(self, new_type: DataType) -> "Field":
+        ...
+
 
 class Scalar:
 
@@ -38,6 +41,9 @@ class Schema:
         ...
 
     def with_metadata(self, metadata: dict) -> "Schema":
+        ...
+
+    def __iter__(self) -> typing.Iterator[Field]:
         ...
 
 

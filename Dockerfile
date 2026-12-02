@@ -1,4 +1,4 @@
-FROM python:3.13 AS builder
+FROM python:3.15 AS builder
 ENV APP_ROOT=/usr/src/app
 WORKDIR ${APP_ROOT}
 
@@ -13,7 +13,7 @@ RUN --mount=from=ghcr.io/astral-sh/uv,source=/uv,target=/bin/uv \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
     uv sync --frozen --all-extras --no-dev --no-install-project --no-editable
 
-FROM python:3.13-slim
+FROM python:3.15-slim
 ENV APP_ROOT=/usr/src/app
 WORKDIR ${APP_ROOT}
 

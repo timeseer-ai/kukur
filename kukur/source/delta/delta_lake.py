@@ -18,7 +18,7 @@ except ImportError:
 from collections.abc import Generator
 from dataclasses import dataclass
 from dataclasses import field as data_field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from enum import Enum
 from typing import Any
 
@@ -189,7 +189,7 @@ class DeltaLakeSource:
         column_names = (
             self.__options.tag_columns + ["ts"] + self.__options.field_columns
         )
-        row_data = DeltaTable(self.__options.uri).to_pyarrow_table()
+        row_data = _read_table(DeltaTable(self.__options.uri))
         row_data = map_row_columns(
             row_data, column_names, self.__options.column_mapping, self.__quality_mapper
         )
@@ -217,37 +217,38 @@ class DeltaLakeSource:
         if pa.types.is_timestamp(schema.field(effective_column_mapping["ts"]).type):
             is_timestamp = True
 
-        partitions: list[tuple[str, str, list[str] | str]] = []
+        filters: list[tuple[str, str, Any]] = []
         for partition in self.__options.partitions:
             if partition.origin == PartitionOrigin.TAG:
-                partitions.append(self._format_tag_partition(partition, selector))
+                filters.append(self._format_tag_partition(partition, selector))
             if partition.origin == PartitionOrigin.TIMESTAMP:
-                partitions.append(
+                filters.append(
                     self._format_timestamp_partition(partition, start_date, end_date)
                 )
-        filters = []
         if is_timestamp:
-            tz = schema.field(effective_column_mapping["ts"]).type.tz
+            ts_type = schema.field(effective_column_mapping["ts"]).type
             filters.extend(
                 [
                     (
                         effective_column_mapping["ts"],
                         ">=",
-                        _parquet_timestamp(start_date, tz),
+                        _timestamp_filter_value(start_date, ts_type.tz),
                     ),
                     (
                         effective_column_mapping["ts"],
                         "<",
-                        _parquet_timestamp(end_date, tz),
+                        _timestamp_filter_value(end_date, ts_type.tz),
                     ),
                 ]
             )
         for tag_key, tag_value in selector.tags.items():
             filters.append(
-                _get_tag_filter_value(
-                    schema, effective_column_mapping[tag_key], tag_value
-                )
+                (effective_column_mapping[tag_key], "=", tag_value),
             )
+        filters = [
+            (column, op, _cast_filter_value(schema, column, value))
+            for column, op, value in filters
+        ]
 
         columns = ["ts", selector.field]
         if self.__quality_mapper.is_present():
@@ -256,9 +257,7 @@ class DeltaLakeSource:
             effective_column_mapping[column_name] for column_name in columns
         ]
 
-        table = delta_table.to_pyarrow_table(
-            partitions, columns=data_columns, filters=filters
-        )
+        table = _read_table(delta_table, columns=data_columns, filters=filters)
 
         output_columns = ["ts", "value"]
         if self.__quality_mapper.is_present():
@@ -277,7 +276,7 @@ class DeltaLakeSource:
         return self.__options.column_mapping.get(column_name, column_name)
 
     def _read_pivot_data(self) -> pa.Table:
-        all_data = DeltaTable(self.__options.uri).to_pyarrow_table()
+        all_data = _read_table(DeltaTable(self.__options.uri))
         all_data = map_pivot_columns(self.__options.column_mapping, all_data)
         all_data = cast_ts_column(
             all_data, self.__options.data_datetime_format, self.__options.data_timezone
@@ -293,7 +292,7 @@ class DeltaLakeSource:
                 yield SeriesSelector(source_name, tags, field_name)
 
     def _read_file(self, file_like) -> pa.Table:
-        return DeltaTable(file_like).to_pyarrow_table()
+        return _read_table(DeltaTable(file_like))
 
     def _format_tag_partition(
         self,
@@ -356,12 +355,41 @@ class DeltaLakeSource:
         return (column, "in", partition_values)
 
 
-def _get_tag_filter_value(
-    schema: pa.Schema, column: str, value: str
-) -> tuple[str, str, str | int]:
-    if pa.types.is_integer(schema.field(column).type):
-        return (column, "=", int(value))
-    return (column, "=", value)
+def _read_table(
+    delta_table: "DeltaTable",
+    *,
+    columns: list[str] | None = None,
+    filters: list[tuple[str, str, Any]] | None = None,
+) -> pa.Table:
+    """Read a Delta table using the DataFusion engine.
+
+    Top-level string views are cast back to regular strings.
+    """
+    table = delta_table.to_pyarrow_table(
+        columns=columns, filters=filters or None, engine="datafusion"
+    )
+    return table.cast(
+        pa.schema(
+            [
+                field.with_type(pa.string())
+                if pa.types.is_string_view(field.type)
+                else field
+                for field in table.schema
+            ]
+        )
+    )
+
+
+def _cast_filter_value(schema: pa.Schema, column: str, value: Any) -> Any:
+    """Convert string filter values to integers for integer columns.
+
+    Partition values and tag values are strings, but the column can be an integer.
+    """
+    if isinstance(value, list):
+        return [_cast_filter_value(schema, column, v) for v in value]
+    if isinstance(value, str) and pa.types.is_integer(schema.field(column).type):
+        return int(value)
+    return value
 
 
 def from_config(config: dict, quality_mapper: QualityMapper) -> DeltaLakeSource:
@@ -382,5 +410,14 @@ def from_config(config: dict, quality_mapper: QualityMapper) -> DeltaLakeSource:
     )
 
 
-def _parquet_timestamp(value: datetime, tz: str | None):
-    return pa.scalar(value, pa.timestamp("us", tz))
+def _timestamp_filter_value(value: datetime, tz: str | None) -> datetime:
+    """Return a timestamp that compares correctly against a column in timezone tz.
+
+    Timestamps without a timezone are assumed to be in UTC.
+    """
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    value = value.astimezone(UTC)
+    if tz is None:
+        return value.replace(tzinfo=None)
+    return value
