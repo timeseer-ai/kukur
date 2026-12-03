@@ -108,8 +108,10 @@ class CogniteConfiguration:
 
     base_url: str
     project: str
+    project_url: str
     oidc: OIDCConfig
     spaces: list[str]
+    headers: dict[str, str]
     timeout_seconds: float
     verify_ssl: bool
     proxy: str | None
@@ -126,10 +128,22 @@ class CogniteConfiguration:
             isinstance(space, str) for space in spaces
         ):
             raise InvalidSourceException('"spaces" must be a list of space names')
+        headers = data.get("headers", {})
+        if not isinstance(headers, dict) or not all(
+            isinstance(name, str) and isinstance(value, str)
+            for name, value in headers.items()
+        ):
+            raise InvalidSourceException(
+                '"headers" must be a table of header names and values'
+            )
         base_url = data["base_url"].rstrip("/")
+        project_url = (
+            data.get("project_url") or f"{base_url}/api/v1/projects/{data['project']}"
+        )
         return cls(
             base_url=base_url,
             project=data["project"],
+            project_url=project_url.rstrip("/"),
             oidc=OIDCConfig(
                 client_id=data["client_id"],
                 client_secret=data["client_secret"],
@@ -137,6 +151,7 @@ class CogniteConfiguration:
                 scope=data.get("scope") or f"{base_url}/.default",
             ),
             spaces=spaces,
+            headers=headers,
             timeout_seconds=data.get("timeout_seconds", 60),
             verify_ssl=data.get("verify_ssl", True),
             proxy=data.get("proxy"),
@@ -479,11 +494,14 @@ class CogniteSource:
 
     def _session(self) -> "requests.Session":
         session = _new_session(self.__config)
+        # Not in _new_session: the token request must not send these headers
+        # to the identity provider.
+        session.headers.update(self.__config.headers)
         session.auth = self.__auth
         return session
 
     def _post(self, session, path: str, body: dict[str, Any]) -> dict[str, Any]:
-        url = f"{self.__config.base_url}/api/v1/projects/{self.__config.project}/{path}"
+        url = f"{self.__config.project_url}/{path}"
         throttle_count = 1
         token_replaced = False
         while True:

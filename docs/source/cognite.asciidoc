@@ -15,6 +15,8 @@ client_id = "<client id>"
 client_secret = "<client secret>"
 scope = "" # optional: defaults to "<base_url>/.default"
 spaces = [] # optional: only read the time series in these spaces
+project_url = "" # optional: defaults to "<base_url>/api/v1/projects/<project>"
+headers = {} # optional: additional HTTP headers to send to CDF
 timeout_seconds = 60 # optional: the maximum time to wait for a response
 verify_ssl = true # optional: verify the TLS certificate of the server
 proxy = "" # optional: connect using a proxy server
@@ -69,6 +71,30 @@ The client needs these capabilities in the CDF project:
 - `dataModelInstancesAcl:READ` for the spaces that contain time series
 - `dataModelInstancesAcl:READ` for the `cdf_cdm_units` space, to read the symbols of units
 - `timeSeriesAcl:READ`, since CDF can refuse to return data points without it
+
+=== API gateways
+
+The source can reach CDF through an API gateway, such as Azure API Management.
+
+`project_url` is the URL that replaces `<base_url>/api/v1/projects/<project>`.
+For example, when the gateway forwards `https://gateway.example.org/cdf/timeseries/data/list` to `https://api.cognitedata.com/api/v1/projects/my-project/timeseries/data/list`, `project_url` is `https://gateway.example.org/cdf`.
+Keep `base_url` set to the URL of the CDF cluster, since it is used for the default `scope`.
+
+`headers` are sent with every request to CDF, but not with token requests.
+Use them to send the API key that the gateway requires, for example `headers = { apikey = "<api key>" }`.
+The source sets the `Authorization` header itself.
+
+```toml
+[source.cognite]
+type = "cognite"
+base_url = "https://api.cognitedata.com"
+project = "my-project"
+project_url = "https://gateway.example.org/cdf"
+oidc_token_url = "https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000/oauth2/v2.0/token"
+client_id = "00000000-0000-0000-0000-000000000000"
+client_secret = "<client secret>"
+headers = { apikey = "<api key>" }
+```
 
 === Example
 

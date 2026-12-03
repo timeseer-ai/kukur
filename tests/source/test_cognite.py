@@ -25,6 +25,7 @@ from kukur.source.cognite import cognite
 from kukur.source.token_cache import InMemoryTokenCacheFactory, Token
 
 BASE_URL = "https://example.cognitedata.com"
+GATEWAY_URL = "https://gateway.example.org/cdf"
 TOKEN_URL = "https://login.example.org/tenant/oauth2/v2.0/token"
 CONFIG = {
     "type": "cognite",
@@ -64,12 +65,14 @@ class FakeCognite:
     def __init__(self, responses: dict[str, list[MockResponse]]):
         self.responses = responses
         self.requests: list[tuple[str, Any]] = []
+        self.urls: list[str] = []
 
     def post(self, url: str, json=None, data=None, timeout=None) -> MockResponse:
         assert timeout is not None
         for path, queue in self.responses.items():
             if url.endswith(path):
                 self.requests.append((path, json if json is not None else data))
+                self.urls.append(url)
                 return queue.pop(0)
         raise AssertionError(f"unexpected request: {url}")
 
@@ -158,6 +161,58 @@ def test_empty_scope_uses_default():
     assert config.oidc.scope == f"{BASE_URL}/.default"
 
 
+def test_default_project_url():
+    config = cognite.CogniteConfiguration.from_data(CONFIG)
+    assert config.project_url == f"{BASE_URL}/api/v1/projects/test-project"
+
+
+def test_configured_project_url():
+    config = cognite.CogniteConfiguration.from_data(
+        CONFIG | {"project_url": GATEWAY_URL + "/"}
+    )
+    assert config.project_url == GATEWAY_URL
+    assert config.oidc.scope == f"{BASE_URL}/.default"
+
+
+def test_empty_project_url_uses_default():
+    config = cognite.CogniteConfiguration.from_data(CONFIG | {"project_url": ""})
+    assert config.project_url == f"{BASE_URL}/api/v1/projects/test-project"
+
+
+@pytest.mark.parametrize("headers", ["apikey", ["apikey"], {"apikey": 1}])
+def test_headers_must_be_a_table_of_strings(headers: Any):
+    with pytest.raises(InvalidSourceException, match="headers"):
+        cognite.from_config(CONFIG | {"headers": headers}, StaticTokenCache())
+
+
+@pytest.mark.parametrize(
+    ("options", "project_url"),
+    [
+        ({}, f"{BASE_URL}/api/v1/projects/test-project"),
+        ({"project_url": GATEWAY_URL}, GATEWAY_URL),
+    ],
+)
+def test_requests_use_project_url(options: dict[str, str], project_url: str):
+    fake = FakeCognite({"models/instances/list": [MockResponse({"items": []})]})
+    source = make_source(**options)
+    with patch("requests.Session.post", side_effect=fake.post):
+        list(source.search(SeriesSearch("Cognite")))
+
+    assert fake.urls == [f"{project_url}/models/instances/list"]
+
+
+def test_headers_are_not_sent_to_the_identity_provider():
+    source = make_source(headers={"apikey": "key"})
+    with source._session() as session:
+        assert session.headers["apikey"] == "key"
+
+    config = cognite.CogniteConfiguration.from_data(
+        CONFIG | {"headers": {"apikey": "key"}}
+    )
+    with cognite._new_session(config) as token_session:
+        assert "apikey" not in token_session.headers
+
+
 def test_documented_configuration():
     """The configuration template in the documentation works when copied as-is."""
     documentation = Path("docs/source/cognite.asciidoc").read_text(encoding="utf-8")
@@ -169,7 +224,12 @@ def test_documented_configuration():
     config = cognite.CogniteConfiguration.from_data(source_config)
 
     assert config.oidc.scope == "https://<cluster>.cognitedata.com/.default"
+    assert (
+        config.project_url
+        == "https://<cluster>.cognitedata.com/api/v1/projects/<project>"
+    )
     assert config.spaces == []
+    assert config.headers == {}
     assert config.proxy == ""
     session = cognite._new_session(config)
     assert session.proxies == {}
