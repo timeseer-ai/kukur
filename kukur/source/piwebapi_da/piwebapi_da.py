@@ -6,10 +6,15 @@
 from collections.abc import Generator
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Any
 
 import pyarrow as pa
 
-from kukur.source.piwebapi_af.pi_asset_framework import PIWebAPIConnection
+from kukur.source.piwebapi_af.pi_asset_framework import (
+    DatabaseURLBuilder,
+    PIWebAPIConnection,
+    PointAttributeLookup,
+)
 
 try:
     import requests  # noqa: F401
@@ -151,6 +156,13 @@ class PIDataArchive:
                 "max_returned_items_per_call", 150000
             ),
         )
+        self._point_attribute_lookup = PointAttributeLookup(
+            config.get("point_attributes", []),
+            self._session,
+            DatabaseURLBuilder(self.__data_archive_uri).root("batch"),
+            self._request_properties.timeout_seconds,
+            config.get("max_returned_metadata_items_per_call", 150),
+        )
 
     def search(self, selector: SeriesSearch) -> Generator[Metadata, None, None]:
         """Return all tags in the Data Archive."""
@@ -184,11 +196,15 @@ class PIDataArchive:
                 break
 
             page = page + 1
+            point_attribute_values = self._point_attribute_lookup.lookup(
+                [point["Links"]["Self"] for point in points]
+            )
             for point in points:
                 metadata = _get_metadata(
                     SeriesSelector(selector.source, point["Name"]),
                     point,
                     dictionary_lookup,
+                    point_attribute_values.get(point["Links"]["Self"], {}),
                 )
                 if metadata is not None:
                     yield metadata
@@ -218,7 +234,16 @@ class PIDataArchive:
         if len(items) == 0:
             raise InvalidDataError("Series not found")
 
-        metadata = _get_metadata(selector, items[0], dictionary_lookup)
+        point = items[0]
+        point_attribute_values = self._point_attribute_lookup.lookup(
+            [point["Links"]["Self"]]
+        )
+        metadata = _get_metadata(
+            selector,
+            point,
+            dictionary_lookup,
+            point_attribute_values.get(point["Links"]["Self"], {}),
+        )
         if metadata is None:
             return Metadata(selector)
         return metadata
@@ -361,7 +386,10 @@ class PIDataArchive:
 
 
 def _get_metadata(
-    selector: SeriesSelector, point: dict, dictionary_lookup: _DictionaryLookup
+    selector: SeriesSelector,
+    point: dict,
+    dictionary_lookup: _DictionaryLookup,
+    point_attribute_values: dict[str, Any],
 ) -> Metadata | None:
     metadata = Metadata(SeriesSelector(selector.source, point["Name"]))
     metadata.set_field(fields.Description, point["Descriptor"])
@@ -394,6 +422,8 @@ def _get_metadata(
     if point_type not in point_types:
         return None
     metadata.set_field(fields.DataType, point_types[point_type])
+    for name, value in point_attribute_values.items():
+        metadata.set_field_by_name(name, value)
     return metadata
 
 

@@ -8,7 +8,7 @@ import json
 import logging
 import time
 import urllib.parse
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import PurePosixPath
@@ -143,6 +143,7 @@ class AFTemplateSourceConfiguration:
     use_attribute_path: bool
     metadata_attributes: dict[str, list[MetadataAttribute]]
     element_paths: list[str] | None
+    point_attributes: list[str]
 
     @classmethod
     def from_data(cls, config: dict) -> "AFTemplateSourceConfiguration":
@@ -164,6 +165,7 @@ class AFTemplateSourceConfiguration:
                 ).items()
             },
             config.get("element_paths"),
+            config.get("point_attributes", []),
         )
 
 
@@ -371,6 +373,13 @@ class PIAssetFramework:
         self._config = AFTemplateSourceConfiguration.from_data(config)
         self._session = connection.session
         self._url = DatabaseURLBuilder(self._config.database_uri)
+        self._point_attribute_lookup = PointAttributeLookup(
+            self._config.point_attributes,
+            self._session,
+            self._url.root("batch"),
+            self._request_properties.metadata_request_timeout_seconds,
+            self._request_properties.max_returned_metadata_items_per_call,
+        )
 
     def search(self, selector: SeriesSearch) -> Generator[Metadata, None, None]:
         """Return all attributes in the Asset Framework."""
@@ -471,6 +480,11 @@ class PIAssetFramework:
         metadata_attribute_lookup: "_MetadataAttributeLookup",
     ) -> Generator[Metadata, None, None]:
         metadata_attribute_values = metadata_attribute_lookup.lookup(elements)
+        point_attribute_values = self._lookup_point_attributes(
+            attribute
+            for element_attributes in attributes
+            for attribute in element_attributes["Content"].get("Items", [])
+        )
         for i, element in enumerate(elements):
             element_metadata = {}
             template_name = element.get("TemplateName", self._config.element_template)
@@ -482,10 +496,8 @@ class PIAssetFramework:
                 )
 
             for attribute in attributes[i]["Content"].get("Items", []):
-                if self._config.attribute_names is not None:
-                    attribute_path = attribute["Path"].split("|", maxsplit=1)[1]
-                    if attribute_path not in self._config.attribute_names:
-                        continue
+                if not self._is_series(attribute):
+                    continue
 
                 field_name = self._name_attribute(attribute)
                 tags = {
@@ -497,28 +509,22 @@ class PIAssetFramework:
                     tags["element"] = element["Name"]
                     field_name = "value"
 
-                if (
-                    "DataReferencePlugIn" in attribute
-                    and attribute["DataReferencePlugIn"]
-                    in self._config.allowed_data_references
-                ):
-                    metadata = _get_metadata(
-                        SeriesSelector(selector.source, tags, field_name),
-                        attribute,
-                        element_metadata,
+                metadata = _get_metadata(
+                    SeriesSelector(selector.source, tags, field_name),
+                    attribute,
+                    element_metadata
+                    | point_attribute_values.get(attribute["WebId"], {}),
+                )
+                if metadata is not None:
+                    if metadata.get_field(fields.Description) == "":
+                        metadata.set_field(fields.Description, element["Description"])
+                    dictionary_lookup.lookup_dictionary(metadata, attribute)
+                    _set_metadata_attribute_values(
+                        metadata,
+                        element,
+                        metadata_attribute_values.get(element["WebId"], {}),
                     )
-                    if metadata is not None:
-                        if metadata.get_field(fields.Description) == "":
-                            metadata.set_field(
-                                fields.Description, element["Description"]
-                            )
-                        dictionary_lookup.lookup_dictionary(metadata, attribute)
-                        _set_metadata_attribute_values(
-                            metadata,
-                            element,
-                            metadata_attribute_values.get(element["WebId"], {}),
-                        )
-                        yield metadata
+                    yield metadata
 
     def _search_element_paths(
         self, selector: SeriesSearch
@@ -634,6 +640,7 @@ class PIAssetFramework:
                         "Items.Zero",
                         "Items.Links.EnumerationValues",
                         "Items.Links.Element",
+                        "Items.Links.Point",
                     ]
                 ),
                 "maxCount": self._request_properties.max_returned_metadata_items_per_call,
@@ -707,7 +714,9 @@ class PIAssetFramework:
             element_request["Content"]
             for element_request in result["GetElement"]["Content"].get("Items")
         ]
+        attributes = result["GetAttributes"]["Content"]["Items"]
         metadata_attribute_values = metadata_attribute_lookup.lookup(elements)
+        point_attribute_values = self._lookup_point_attributes(attributes)
         for i, element in enumerate(elements):
             element_metadata = {}
             if (
@@ -722,11 +731,9 @@ class PIAssetFramework:
                     element["CategoryNames"]
                 )
 
-            attribute = result["GetAttributes"]["Content"]["Items"][i]
-            if self._config.attribute_names is not None:
-                attribute_path = attribute["Path"].split("|", maxsplit=1)[1]
-                if attribute_path not in self._config.attribute_names:
-                    continue
+            attribute = attributes[i]
+            if not self._is_series(attribute):
+                continue
 
             field_name = self._name_attribute(attribute)
             tags = {
@@ -738,26 +745,47 @@ class PIAssetFramework:
                 tags["element"] = element["Name"]
                 field_name = "value"
 
-            if (
-                "DataReferencePlugIn" in attribute
-                and attribute["DataReferencePlugIn"]
-                in self._config.allowed_data_references
-            ):
-                metadata = _get_metadata(
-                    SeriesSelector(source_name, tags, field_name),
-                    attribute,
-                    element_metadata,
+            metadata = _get_metadata(
+                SeriesSelector(source_name, tags, field_name),
+                attribute,
+                element_metadata | point_attribute_values.get(attribute["WebId"], {}),
+            )
+            if metadata is not None:
+                if metadata.get_field(fields.Description) == "":
+                    metadata.set_field(fields.Description, element["Description"])
+                dictionary_lookup.lookup_dictionary(metadata, attribute)
+                _set_metadata_attribute_values(
+                    metadata,
+                    element,
+                    metadata_attribute_values.get(element["WebId"], {}),
                 )
-                if metadata is not None:
-                    if metadata.get_field(fields.Description) == "":
-                        metadata.set_field(fields.Description, element["Description"])
-                    dictionary_lookup.lookup_dictionary(metadata, attribute)
-                    _set_metadata_attribute_values(
-                        metadata,
-                        element,
-                        metadata_attribute_values.get(element["WebId"], {}),
-                    )
-                    yield metadata
+                yield metadata
+
+    def _is_series(self, attribute: dict) -> bool:
+        if self._config.attribute_names is not None:
+            attribute_path = attribute["Path"].split("|", maxsplit=1)[1]
+            if attribute_path not in self._config.attribute_names:
+                return False
+        return (
+            "DataReferencePlugIn" in attribute
+            and attribute["DataReferencePlugIn"] in self._config.allowed_data_references
+        )
+
+    def _lookup_point_attributes(
+        self, attributes: Iterable[dict]
+    ) -> dict[str, dict[str, Any]]:
+        """Return the point attribute values of the PI Point of each attribute by attribute WebId."""
+        point_urls = {
+            attribute["WebId"]: attribute["Links"]["Point"]
+            for attribute in attributes
+            if self._is_series(attribute) and "Point" in attribute.get("Links", {})
+        }
+        values = self._point_attribute_lookup.lookup(list(point_urls.values()))
+        return {
+            web_id: values[point_url]
+            for web_id, point_url in point_urls.items()
+            if point_url in values
+        }
 
     def get_data(
         self, selector: SeriesSelector, start_date: datetime, end_date: datetime
@@ -999,6 +1027,7 @@ class PIAssetFramework:
                     "Items.Span",
                     "Items.Zero",
                     "Items.Links.EnumerationValues",
+                    "Items.Links.Point",
                 ]
             ),
             "maxCount": self._request_properties.max_returned_metadata_items_per_call,
@@ -1460,6 +1489,86 @@ class _MetadataAttributeLookup:
 
 class _AncestorUnavailableException(KukurException):
     """Raised when an ancestor of an element failed to load."""
+
+
+class PointAttributeLookup:
+    """Look up the values of PI Point attributes, such as the point source.
+
+    Each attribute of each point needs its own request,
+    as a point that lacks one of several requested attributes fails the request for all of them.
+    The requests are sent in separate batch requests.
+    Value lookups can fail,
+    which should not prevent the series of a point from being found.
+    """
+
+    def __init__(  # noqa: PLR0913
+        self,
+        point_attributes: list[str],
+        session,
+        batch_url: str,
+        timeout_seconds: float,
+        requests_per_batch: int,
+    ):
+        self._point_attributes = point_attributes
+        self._session = session
+        self._batch_url = batch_url
+        self._timeout_seconds = timeout_seconds
+        self._requests_per_batch = requests_per_batch
+
+    def lookup(self, point_urls: list[str]) -> dict[str, dict[str, Any]]:
+        """Return the point attribute values by the self URL of the point."""
+        lookups = [
+            (point_url, attribute_name)
+            for point_url in dict.fromkeys(point_urls)
+            for attribute_name in self._point_attributes
+        ]
+        values: dict[str, dict[str, Any]] = {}
+        for start_index in range(0, len(lookups), self._requests_per_batch):
+            self._lookup_batch(
+                lookups[start_index : start_index + self._requests_per_batch], values
+            )
+        return values
+
+    def _lookup_batch(
+        self, lookups: list[tuple[str, str]], values: dict[str, dict[str, Any]]
+    ):
+        batch_query = {
+            str(i): {
+                "Method": "GET",
+                "Resource": add_query_params(
+                    f"{point_url}/attributes/{urllib.parse.quote(attribute_name)}",
+                    {"selectedFields": "Value"},
+                ),
+            }
+            for i, (point_url, attribute_name) in enumerate(lookups)
+        }
+        try:
+            response = self._session.post(
+                self._batch_url,
+                timeout=self._timeout_seconds,
+                json=batch_query,
+            )
+            response.raise_for_status()
+            result = response.json()
+        except (RequestException, ValueError) as err:
+            logger.warning("Failed to look up point attribute values: %s", err)
+            return
+
+        for i, (point_url, attribute_name) in enumerate(lookups):
+            batch_response = result.get(str(i))
+            if batch_response is None or batch_response["Status"] == HTTP_NOT_FOUND:
+                continue
+            if batch_response["Status"] != HTTP_OK:
+                logger.warning(
+                    "Failed to look up point attribute %s of %s: %s",
+                    attribute_name,
+                    point_url,
+                    _extract_error(batch_response),
+                )
+                continue
+            value = batch_response["Content"]["Value"]
+            if value is not None and value != "":
+                values.setdefault(point_url, {})[attribute_name] = value
 
 
 def _read_attribute_values(lookups: dict[str, str], result: dict) -> dict[str, Any]:

@@ -21,6 +21,7 @@ attributes_as_fields = false # set to true to use the attribute name as the fiel
 use_attribute_path = true # set to false to use the attribute name instead for the tag/field.
 metadata_attributes = {} # optional: metadata field name to attribute name of the element or an ancestor
 element_paths = [] # optional: return only attributes of the elements at these paths
+point_attributes = [] # optional: PI Point attributes to return as metadata, such as "pointsource"
 web_id_type = "Full" # one of Full, IDOnly, PathOnly
 max_returned_items_per_call = 150000
 max_returned_metadata_items_per_call = 150
@@ -147,6 +148,25 @@ The values are requested in a separate batch request after the elements have bee
 which uses `metadata_request_timeout_seconds`.
 When a value lookup fails, a warning is logged and the metadata field is left empty.
 Values that are not good are ignored.
+
+`point_attributes` sets metadata fields of series with a PI Point data reference to the value of attributes of that PI Point.
+The metadata field has the name of the point attribute, as written in the configuration.
+
+For example,
+this sets the `pointsource` and `location1` metadata fields:
+
+```toml
+point_attributes = ["pointsource", "location1"]
+```
+
+Each attribute of each PI Point is requested separately, in batch requests after the attributes have been found.
+These use `metadata_request_timeout_seconds` and send at most `max_returned_metadata_items_per_call` requests at a time.
+This makes a search slower, by about one request per point for each point attribute.
+
+A point that does not have an attribute,
+such as a `base` class point that has no `location1`,
+leaves the metadata field empty.
+When a lookup fails, a warning is logged and the metadata field is left empty.
 
 When `element_template` is not defined,
 `attribute_category` can be used to search for all attributes available in the asset framework matching the given category.
