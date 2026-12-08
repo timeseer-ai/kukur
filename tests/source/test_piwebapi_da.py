@@ -1,10 +1,13 @@
 # SPDX-FileCopyrightText: 2022 Timeseer.AI
 # SPDX-License-Identifier: Apache-2.0
 
+import logging
 from datetime import datetime
 from unittest.mock import patch
+from urllib.parse import urlparse
 
 import pyarrow as pa
+import requests
 from dateutil.parser import parse as parse_date
 
 from kukur import DataType, Quality, SeriesSelector, quality
@@ -394,6 +397,7 @@ TIMESTAMP_POINT = {
     "Name": "CDT160",
     "PointType": "Timestamp",
     "Links": {
+        "Self": "https://test_pi.net/points/3",
         "RecordedData": "https://test_pi.net/streams/3/recorded",
         "PlotData": "https://test_pi.net/streams/3/plot",
     },
@@ -478,3 +482,174 @@ def test_get_plot_data_timestamp_point(_) -> None:
         interval_count=200,
     )
     assert data["value"].to_pylist() == [parse_date("2019-06-01T08:30:00Z"), None]
+
+
+DATA_ARCHIVE_URI = "https://test_pi.net/piwebapi/dataservers/DS1"
+
+POINT_ATTRIBUTE_VALUES = {
+    ("1", "pointsource"): "L",
+    ("1", "location1"): 0,
+    ("2", "pointsource"): "R",
+}
+
+
+def mocked_requests_get_data_archive(*args, **kwargs):
+    if args[0] == DATA_ARCHIVE_URI:
+        return mocked_requests_get("https://test_pi.net", **kwargs)
+    return mocked_requests_get(*args, **kwargs)
+
+
+class MockPostResponse:
+    def __init__(self, json_data, status_code):
+        self.json_data = json_data
+        self.status_code = status_code
+
+    def raise_for_status(self):
+        return
+
+    def json(self):
+        return self.json_data
+
+
+def _point_attribute_response(batch_query: dict, failing: set) -> dict:
+    result = {}
+    for batch_id, request in batch_query.items():
+        _, _, point_id, _, attribute_name = urlparse(request["Resource"]).path.split(
+            "/"
+        )
+        if (point_id, attribute_name) in failing:
+            result[batch_id] = {
+                "Status": 500,
+                "Headers": {},
+                "Content": {"Errors": ["Lookup failed"]},
+            }
+        elif (point_id, attribute_name) in POINT_ATTRIBUTE_VALUES:
+            result[batch_id] = {
+                "Status": 200,
+                "Headers": {},
+                "Content": {
+                    "Value": POINT_ATTRIBUTE_VALUES[(point_id, attribute_name)]
+                },
+            }
+        else:
+            result[batch_id] = {
+                "Status": 404,
+                "Headers": {},
+                "Content": {
+                    "Errors": [f"No point attribute named '{attribute_name}' exists."]
+                },
+            }
+    return result
+
+
+def _mocked_requests_point_attributes(failing: set):
+    def post(*args, **kwargs):
+        assert args[0] == "https://test_pi.net/piwebapi/batch"
+        return MockPostResponse(_point_attribute_response(kwargs["json"], failing), 207)
+
+    return post
+
+
+def _point_attribute_source(**config):
+    return from_config(
+        {
+            "data_archive_uri": DATA_ARCHIVE_URI,
+            "point_attributes": ["pointsource", "location1"],
+            **config,
+        }
+    )
+
+
+@patch("requests.Session.get", side_effect=mocked_requests_get_data_archive)
+def test_search_point_attributes(_get, caplog) -> None:
+    with (
+        patch(
+            "requests.Session.post",
+            side_effect=_mocked_requests_point_attributes(set()),
+        ) as post,
+        caplog.at_level(logging.WARNING),
+    ):
+        series = list(_point_attribute_source().search(SeriesSearch("Test")))
+
+    assert post.call_count == 1
+    assert len(post.call_args.kwargs["json"]) == 4
+    assert series[0].get_field_by_name("pointsource") == "L"
+    assert series[0].get_field_by_name("location1") == 0
+    assert series[1].get_field_by_name("pointsource") == "R"
+    assert series[1].get_field_by_name("location1") is None
+    assert caplog.text == ""
+
+
+@patch("requests.Session.get", side_effect=mocked_requests_get_data_archive)
+def test_get_metadata_point_attributes(_get) -> None:
+    with patch(
+        "requests.Session.post", side_effect=_mocked_requests_point_attributes(set())
+    ) as post:
+        metadata = _point_attribute_source().get_metadata(
+            SeriesSelector("Test", "CDT158")
+        )
+
+    assert len(post.call_args.kwargs["json"]) == 2
+    assert metadata.get_field_by_name("pointsource") == "L"
+    assert metadata.get_field_by_name("location1") == 0
+
+
+@patch("requests.Session.get", side_effect=mocked_requests_get_data_archive)
+def test_search_point_attributes_in_batches(_get) -> None:
+    with patch(
+        "requests.Session.post", side_effect=_mocked_requests_point_attributes(set())
+    ) as post:
+        series = list(
+            _point_attribute_source(max_returned_metadata_items_per_call=3).search(
+                SeriesSearch("Test")
+            )
+        )
+
+    assert [len(call.kwargs["json"]) for call in post.call_args_list] == [3, 1]
+    assert series[1].get_field_by_name("pointsource") == "R"
+
+
+@patch("requests.Session.get", side_effect=mocked_requests_get_data_archive)
+def test_search_point_attributes_failed_lookup(_get, caplog) -> None:
+    with (
+        patch(
+            "requests.Session.post",
+            side_effect=_mocked_requests_point_attributes({("1", "pointsource")}),
+        ),
+        caplog.at_level(logging.WARNING),
+    ):
+        series = list(_point_attribute_source().search(SeriesSearch("Test")))
+
+    assert len(series) == 2
+    assert series[0].get_field_by_name("pointsource") is None
+    assert series[0].get_field_by_name("location1") == 0
+    assert "Lookup failed" in caplog.text
+
+
+@patch("requests.Session.get", side_effect=mocked_requests_get_data_archive)
+def test_search_point_attributes_failed_batch(_get, caplog) -> None:
+    with (
+        patch(
+            "requests.Session.post",
+            side_effect=requests.exceptions.ReadTimeout("Read timed out"),
+        ),
+        caplog.at_level(logging.WARNING),
+    ):
+        series = list(_point_attribute_source().search(SeriesSearch("Test")))
+
+    assert len(series) == 2
+    assert series[0].get_field_by_name("pointsource") is None
+    assert "Read timed out" in caplog.text
+
+
+@patch("requests.Session.get", side_effect=mocked_requests_get_data_archive)
+def test_search_without_point_attributes(_get) -> None:
+    with patch("requests.Session.post") as post:
+        series = list(
+            from_config({"data_archive_uri": DATA_ARCHIVE_URI}).search(
+                SeriesSearch("Test")
+            )
+        )
+
+    assert len(series) == 2
+    assert post.call_count == 0

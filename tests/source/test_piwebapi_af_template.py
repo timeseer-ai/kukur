@@ -2154,3 +2154,193 @@ def test_search_element_paths_retries_rate_limited_element() -> None:
         "Capacity",
     ]
     assert len(responses) == 2
+
+
+SHARED_POINTS = {"A2_2": "A1_2"}
+
+
+def _point_url(attribute_web_id: str) -> str:
+    return (
+        f"{WEB_API_URI}points/P_{SHARED_POINTS.get(attribute_web_id, attribute_web_id)}"
+    )
+
+
+def _with_points(response: dict) -> dict:
+    response = copy.deepcopy(response)
+    attributes = response["GetAttributes"]["Content"]["Items"]
+    if "GetElements" in response:
+        attributes = [
+            attribute
+            for element_attributes in attributes
+            for attribute in element_attributes["Content"]["Items"]
+        ]
+    for attribute in attributes:
+        if attribute["DataReferencePlugIn"] == "PI Point":
+            attribute.setdefault("Links", {})["Point"] = _point_url(attribute["WebId"])
+    return response
+
+
+def _point_attribute_response(batch_query: dict) -> dict:
+    result = {}
+    for batch_id, request in batch_query.items():
+        path = urlparse(request["Resource"]).path
+        match = re.fullmatch(r"/piwebapi/points/P_(\w+)/attributes/(\w+)", path)
+        assert match is not None
+        point_id, attribute_name = match.groups()
+        if attribute_name == "pointsource":
+            result[batch_id] = {
+                "Status": 200,
+                "Headers": {},
+                "Content": {"Value": f"source of {point_id}"},
+            }
+        elif point_id == "A1_6":
+            result[batch_id] = {
+                "Status": 404,
+                "Headers": {},
+                "Content": {"Errors": ["No point attribute named 'location1' exists."]},
+            }
+        elif point_id == "A2_6":
+            result[batch_id] = {
+                "Status": 500,
+                "Headers": {},
+                "Content": {"Errors": ["Lookup failed"]},
+            }
+        else:
+            result[batch_id] = {"Status": 200, "Headers": {}, "Content": {"Value": 1}}
+    return result
+
+
+def mocked_requests_point_attributes(*args, **kwargs):
+    if args[0] == f"{WEB_API_URI}batch":
+        batch_query = kwargs["json"]
+        if "GetElements" in batch_query:
+            return MockResponse(_with_points(BATCH_RESPONSE), 200)
+        if "GetElement" in batch_query:
+            return MockResponse(_with_points(BATCH_ATTRIBUTE_CATEGORY_RESPONSE), 200)
+        assert kwargs["timeout"] == 10
+        return MockResponse(_point_attribute_response(batch_query), 207)
+    raise Exception(args[0])
+
+
+def mocked_requests_point_attributes_timeout(*args, **kwargs):
+    if args[0] == f"{WEB_API_URI}batch":
+        if "GetElements" in kwargs["json"]:
+            return MockResponse(_with_points(BATCH_RESPONSE), 200)
+        raise requests.exceptions.ReadTimeout("Read timed out")
+    raise Exception(args[0])
+
+
+@patch("requests.Session.get", side_effect=mocked_requests_get)
+@patch("requests.Session.post", side_effect=mocked_requests_point_attributes)
+def test_search_point_attributes(post, _get, caplog) -> None:
+    source = from_config(
+        {
+            "database_uri": DATABASE_URI,
+            "element_template": "Reactor",
+            "point_attributes": ["pointsource", "location1"],
+        }
+    )
+    with caplog.at_level(logging.WARNING):
+        series_metadata = list(source.search(SeriesSearch("Test")))
+    assert len(series_metadata) == 10
+
+    assert len(post.call_args_list) == 2
+    assert len(post.call_args_list[1].kwargs["json"]) == 9 * 2
+
+    metadata = {
+        metadata.series.tags["__id__"]: metadata for metadata in series_metadata
+    }
+    assert metadata["A1_1"].get_field_by_name("pointsource") == "source of A1_1"
+    assert metadata["A1_1"].get_field_by_name("location1") == 1
+    assert metadata["A2_2"].get_field_by_name("pointsource") == "source of A1_2"
+    assert metadata["A1_6"].get_field_by_name("pointsource") == "source of A1_6"
+    assert metadata["A1_6"].get_field_by_name("location1") is None
+    assert metadata["A2_6"].get_field_by_name("pointsource") == "source of A2_6"
+    assert metadata["A2_6"].get_field_by_name("location1") is None
+    assert "Lookup failed" in caplog.text
+    assert "P_A1_6" not in caplog.text
+
+
+@patch("requests.Session.post", side_effect=mocked_requests_point_attributes)
+def test_search_by_category_point_attributes(_post) -> None:
+    source = from_config(
+        {
+            "database_uri": DATABASE_URI,
+            "attribute_category": "Validation Series",
+            "point_attributes": ["pointsource"],
+        }
+    )
+    series_metadata = list(source.search(SeriesSearch("Test")))
+    assert [
+        metadata.get_field_by_name("pointsource") for metadata in series_metadata
+    ] == ["source of A1", "source of A2"]
+
+
+@patch("requests.Session.get", side_effect=mocked_requests_get)
+@patch("requests.Session.post", side_effect=mocked_requests_point_attributes)
+def test_search_point_attributes_of_selected_attributes(post, _get) -> None:
+    source = from_config(
+        {
+            "database_uri": DATABASE_URI,
+            "element_template": "Reactor",
+            "attribute_names": ["Level"],
+            "point_attributes": ["pointsource"],
+        }
+    )
+    series_metadata = list(source.search(SeriesSearch("Test")))
+    assert len(series_metadata) == 2
+    assert sorted(
+        urlparse(request["Resource"]).path
+        for request in post.call_args_list[1].kwargs["json"].values()
+    ) == [
+        "/piwebapi/points/P_A1_3/attributes/pointsource",
+        "/piwebapi/points/P_A2_3/attributes/pointsource",
+    ]
+
+
+@patch("requests.Session.get", side_effect=mocked_requests_get)
+@patch("requests.Session.post", side_effect=mocked_requests_point_attributes)
+def test_search_point_attributes_in_batches(post, _get) -> None:
+    source = from_config(
+        {
+            "database_uri": DATABASE_URI,
+            "element_template": "Reactor",
+            "point_attributes": ["pointsource", "location1"],
+            "max_returned_metadata_items_per_call": 5,
+        }
+    )
+    series_metadata = list(source.search(SeriesSearch("Test")))
+    assert len(series_metadata) == 10
+    assert [len(call.kwargs["json"]) for call in post.call_args_list[1:]] == [
+        5,
+        5,
+        5,
+        3,
+    ]
+
+
+@patch("requests.Session.get", side_effect=mocked_requests_get)
+@patch("requests.Session.post", side_effect=mocked_requests_point_attributes_timeout)
+def test_search_point_attributes_timeout(_post, _get, caplog) -> None:
+    source = from_config(
+        {
+            "database_uri": DATABASE_URI,
+            "element_template": "Reactor",
+            "point_attributes": ["pointsource"],
+        }
+    )
+    with caplog.at_level(logging.WARNING):
+        series_metadata = list(source.search(SeriesSearch("Test")))
+    assert len(series_metadata) == 10
+    for metadata in series_metadata:
+        assert metadata.get_field_by_name("pointsource") is None
+    assert "Read timed out" in caplog.text
+
+
+@patch("requests.Session.get", side_effect=mocked_requests_get)
+@patch("requests.Session.post", side_effect=mocked_requests_point_attributes)
+def test_search_without_point_attributes(post, _get) -> None:
+    source = from_config({"database_uri": DATABASE_URI, "element_template": "Reactor"})
+    series_metadata = list(source.search(SeriesSearch("Test")))
+    assert len(series_metadata) == 10
+    assert post.call_count == 1

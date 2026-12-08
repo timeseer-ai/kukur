@@ -10,6 +10,8 @@ Sources with `type = "piwebapi-da"` configure connections to OSIsoft PI Data Arc
 type = "piwebapi-da"
 data_archive_uri = "The self-URI of the DataServer"
 max_returned_items_per_call = 150000
+max_returned_metadata_items_per_call = 150
+point_attributes = [] # optional: PI Point attributes to return as metadata, such as "pointsource"
 verify_ssl = true
 timeout_seconds = 60 # The maximum time to wait for a response
 username = "" # optional: username for basic authentication
@@ -54,6 +56,25 @@ This limit is applied to the number of time series (PI Points) and to the number
 The default setting is `150000`.
 
 Adapt the number in the Kukur configuration when it has been increased or decreased on the server.
+
+`point_attributes` sets metadata fields to the value of attributes of the PI Point.
+The metadata field has the name of the point attribute, as written in the configuration.
+
+For example,
+this sets the `pointsource` and `location1` metadata fields:
+
+```toml
+point_attributes = ["pointsource", "location1"]
+```
+
+Each attribute of each PI Point is requested separately, in batch requests.
+`max_returned_metadata_items_per_call` sets how many requests one batch request sends.
+This makes a search slower, by about one request per point for each point attribute.
+
+A point that does not have an attribute,
+such as a `base` class point that has no `location1`,
+leaves the metadata field empty.
+When a lookup fails, a warning is logged and the metadata field is left empty.
 
 Increase `timeout_seconds` when responses could take longer than the already long 2 minutes.
 Use with `query_retry_count` and `query_retry_delay` to work around flaky connections.
