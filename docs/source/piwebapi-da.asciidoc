@@ -12,6 +12,7 @@ data_archive_uri = "The self-URI of the DataServer"
 max_returned_items_per_call = 150000
 max_returned_metadata_items_per_call = 150
 point_attributes = [] # optional: PI Point attributes to return as metadata, such as "pointsource"
+web_id_type = "" # optional: identify series by their WebId of this type: one of Full, IDOnly, PathOnly
 verify_ssl = true
 timeout_seconds = 60 # The maximum time to wait for a response
 username = "" # optional: username for basic authentication
@@ -75,6 +76,14 @@ A point that does not have an attribute,
 such as a `base` class point that has no `location1`,
 leaves the metadata field empty.
 When a lookup fails, a warning is logged and the metadata field is left empty.
+
+Set `web_id_type` to add the https://docs.aveva.com/bundle/pi-web-api-reference/page/help/topics/webid-type.html[WebID] of the PI Point to the series in a `__id__` tag.
+It is one of `Full`, `IDOnly` or `PathOnly`.
+Data of a series with this tag is requested using the WebId directly,
+together with the type of the point in one batch request.
+Without it, each data request first looks up the Data Archive and the PI Point by name.
+
+Setting `web_id_type` changes the tags, and thus the identity, of the series returned by a search.
 
 Increase `timeout_seconds` when responses could take longer than the already long 2 minutes.
 Use with `query_retry_count` and `query_retry_delay` to work around flaky connections.
