@@ -4,14 +4,16 @@
 import logging
 from datetime import datetime
 from unittest.mock import patch
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import pyarrow as pa
+import pytest
 import requests
 from dateutil.parser import parse as parse_date
 
 from kukur import DataType, Quality, SeriesSelector, quality
 from kukur.base import SeriesSearch
+from kukur.exceptions import DataNotFoundException
 from kukur.metadata import fields
 from kukur.source.piwebapi_da import from_config
 
@@ -653,3 +655,154 @@ def test_search_without_point_attributes(_get) -> None:
 
     assert len(series) == 2
     assert post.call_count == 0
+
+
+WEB_API_URI = "https://test_pi.net/piwebapi"
+POINTS_BY_WEB_ID = {
+    point["WebId"]: point for point in [*SAMPLE_POINTS, TIMESTAMP_POINT]
+}
+
+
+def mocked_requests_get_web_id(*args, **kwargs):
+    """Serve points and streams by WebId, relative to the root of the Web API."""
+    url = args[0]
+    if url.startswith(f"{WEB_API_URI}/points/"):
+        web_id = url.removeprefix(f"{WEB_API_URI}/points/")
+        if web_id not in POINTS_BY_WEB_ID:
+            return MockPostResponse({"Errors": ["Not found"]}, 404)
+        return MockPostResponse(POINTS_BY_WEB_ID[web_id], 200)
+    if url.startswith(f"{WEB_API_URI}/streams/"):
+        web_id = url.removeprefix(f"{WEB_API_URI}/streams/").split("/")[0]
+        if web_id not in POINTS_BY_WEB_ID:
+            return MockPostResponse({"Errors": ["Not found"]}, 404)
+        if web_id == "3":
+            return mocked_requests_get_timestamp_point(
+                url.replace("/piwebapi", ""), **kwargs
+            )
+        return mocked_requests_get(url.replace("/piwebapi", ""), **kwargs)
+    return mocked_requests_get_data_archive(*args, **kwargs)
+
+
+def mocked_requests_post_web_id(*args, **kwargs):
+    assert args[0] == f"{WEB_API_URI}/batch"
+    result = {}
+    for batch_id, request in kwargs["json"].items():
+        assert request["Method"] == "GET"
+        parts = urlparse(request["Resource"])
+        params = {key: value[0] for key, value in parse_qs(parts.query).items()}
+        response = mocked_requests_get_web_id(
+            parts._replace(query="").geturl(), params=params
+        )
+        result[batch_id] = {
+            "Status": response.status_code,
+            "Headers": {},
+            "Content": response.json(),
+        }
+    return MockPostResponse(result, 207)
+
+
+def _web_id_source(**config):
+    return from_config(
+        {"data_archive_uri": DATA_ARCHIVE_URI, "web_id_type": "IDOnly", **config}
+    )
+
+
+@patch("requests.Session.get", side_effect=mocked_requests_get_data_archive)
+def test_search_web_id(get) -> None:
+    series = list(_web_id_source().search(SeriesSearch("Test")))
+    points_calls = [
+        call
+        for call in get.call_args_list
+        if call.args[0] == "https://test_pi.net/points"
+    ]
+    assert points_calls[0].kwargs["params"]["webIdType"] == "IDOnly"
+    assert [metadata.series.tags for metadata in series] == [
+        {"series name": "CDT158", "__id__": "1"},
+        {"series name": "CDT159", "__id__": "2"},
+    ]
+
+
+@patch("requests.Session.get", side_effect=mocked_requests_get_data_archive)
+def test_search_without_web_id(get) -> None:
+    series = list(
+        from_config({"data_archive_uri": DATA_ARCHIVE_URI}).search(SeriesSearch("Test"))
+    )
+    assert all(
+        "webIdType" not in call.kwargs.get("params", {}) for call in get.call_args_list
+    )
+    assert [metadata.series.tags for metadata in series] == [
+        {"series name": "CDT158"},
+        {"series name": "CDT159"},
+    ]
+
+
+@patch("requests.Session.get", side_effect=mocked_requests_get_web_id)
+def test_get_metadata_web_id(get) -> None:
+    metadata = _web_id_source().get_metadata(
+        SeriesSelector("Test", {"series name": "CDT158", "__id__": "1"})
+    )
+    assert metadata.series.tags == {"series name": "CDT158", "__id__": "1"}
+    assert metadata.get_field(fields.Description) == "Atmospheric Tower OH Vapor"
+    assert f"{WEB_API_URI}/points/1" in [call.args[0] for call in get.call_args_list]
+
+
+@patch("requests.Session.get", side_effect=mocked_requests_get_web_id)
+def test_get_data_web_id(get) -> None:
+    with patch(
+        "requests.Session.post", side_effect=mocked_requests_post_web_id
+    ) as post:
+        data = _web_id_source(max_returned_items_per_call=4).get_data(
+            SeriesSelector("Test", {"series name": "CDT158", "__id__": "1"}),
+            parse_date("2020-01-01T00:00:00Z"),
+            parse_date("2020-01-02T00:00:00Z"),
+        )
+
+    assert post.call_count == 1
+    assert {call.args[0] for call in get.call_args_list} == {
+        f"{WEB_API_URI}/streams/1/recorded"
+    }
+    assert len(data) == 9
+    assert data["value"].to_pylist()[0] == 81.83204
+
+
+@patch("requests.Session.get", side_effect=mocked_requests_get_web_id)
+def test_get_plot_data_web_id(get) -> None:
+    with patch(
+        "requests.Session.post", side_effect=mocked_requests_post_web_id
+    ) as post:
+        data = _web_id_source(max_returned_items_per_call=10).get_plot_data(
+            SeriesSelector("Test", {"series name": "CDT158", "__id__": "1"}),
+            parse_date("2021-01-01T00:00:00Z"),
+            parse_date("2021-01-02T00:00:00Z"),
+            interval_count=200,
+        )
+
+    assert post.call_count == 1
+    assert get.call_count == 0
+    assert len(data) == 9
+
+
+@patch("requests.Session.get", side_effect=mocked_requests_get_web_id)
+def test_get_data_web_id_timestamp_point(_) -> None:
+    with patch("requests.Session.post", side_effect=mocked_requests_post_web_id):
+        data = _web_id_source().get_data(
+            SeriesSelector("Test", {"series name": "CDT160", "__id__": "3"}),
+            parse_date("2020-01-01T00:00:00Z"),
+            parse_date("2020-01-03T00:00:00Z"),
+        )
+
+    assert data["value"].type == pa.timestamp("us", "UTC")
+    assert data["value"].to_pylist() == [parse_date("2019-06-01T08:30:00Z"), None]
+
+
+@patch("requests.Session.get", side_effect=mocked_requests_get_web_id)
+def test_get_data_web_id_not_found(_) -> None:
+    with (
+        patch("requests.Session.post", side_effect=mocked_requests_post_web_id),
+        pytest.raises(DataNotFoundException),
+    ):
+        _web_id_source().get_data(
+            SeriesSelector("Test", {"series name": "CDT999", "__id__": "999"}),
+            parse_date("2020-01-01T00:00:00Z"),
+            parse_date("2020-01-03T00:00:00Z"),
+        )
