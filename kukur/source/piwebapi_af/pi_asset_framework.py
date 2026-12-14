@@ -6,6 +6,7 @@
 import itertools
 import json
 import logging
+import random
 import time
 import urllib.parse
 from collections.abc import Callable, Generator, Iterable
@@ -47,7 +48,9 @@ HTTP_BAD_REQUEST = 400
 HTTP_NOT_FOUND = 404
 HTTP_TOO_MANY_REQUESTS = 429
 HTTP_SERVICE_UNAVAILABLE = 503
-TRANSIENT_STATUS_CODES = (HTTP_TOO_MANY_REQUESTS, HTTP_SERVICE_UNAVAILABLE)
+
+DEFAULT_THROTTLE_BACKOFF_COUNT = 5
+MAX_THROTTLE_SLEEP_SECONDS = 32
 
 # The components of an element path start with the server and the database.
 FIRST_ELEMENT_INDEX = 2
@@ -64,6 +67,10 @@ class BatchRequestFailedException(KukurException):
 
 class TransientBatchRequestFailedException(BatchRequestFailedException):
     """Raised when a batch query fails because PI Web API is rate limited or unavailable."""
+
+
+class RateLimitedBatchRequestFailedException(TransientBatchRequestFailedException):
+    """Raised when a request in a batch query is rate limited by PI Web API."""
 
 
 @dataclass
@@ -226,6 +233,7 @@ class RequestProperties:
     web_id_type: str
     retry_count: int
     retry_delay: float
+    throttle_backoff_count: int
 
 
 @dataclass
@@ -248,6 +256,9 @@ class PIWebAPIConnection:
         self._auth = AuthenticationProperties.from_data(config)
         self._verify_ssl = config.get("verify_ssl", True)
         self._enable_trace_logging = config.get("enable_trace_logging", False)
+        self.throttle_backoff_count: int = config.get(
+            "throttle_backoff_count", DEFAULT_THROTTLE_BACKOFF_COUNT
+        )
 
         if not self._verify_ssl:
             urllib3.disable_warnings()
@@ -257,7 +268,9 @@ class PIWebAPIConnection:
         session.headers["X-Requested-With"] = "Kukur"
         session.verify = self._verify_ssl
         self._auth.apply(session)
-        self.session = _TracingSession(session, self._enable_trace_logging)
+        self.session = _PIWebAPISession(
+            session, self._enable_trace_logging, self.throttle_backoff_count
+        )
         return self
 
     def __exit__(self, exc_type, exc, tb):
@@ -265,28 +278,46 @@ class PIWebAPIConnection:
             self.session.close()
 
 
-class _TracingSession:
-    """Wrap a requests Session to optionally log all HTTP traffic.
+class _PIWebAPISession:
+    """Wrap a requests Session to back off when rate limited and optionally log all HTTP traffic.
+
+    PI Web API rejects requests beyond its rate limit with status 429 before handling them,
+    so a rate limited request is safe to send again.
 
     When trace logging is enabled, every request logs its method, URL and the
     JSON or query parameters sent, together with the JSON received.
     """
 
-    def __init__(self, session: "Session", enable_trace_logging: bool):
+    def __init__(
+        self,
+        session: "Session",
+        enable_trace_logging: bool,
+        throttle_backoff_count: int,
+    ):
         self._session = session
         self._enable_trace_logging = enable_trace_logging
+        self._throttle_backoff_count = throttle_backoff_count
 
     def get(self, url: str, **kwargs):
-        """Send a GET request, tracing it when enabled."""
-        response = self._session.get(url, **kwargs)
-        self._trace("GET", url, kwargs, response)
-        return response
+        """Send a GET request."""
+        return self._send("GET", self._session.get, url, kwargs)
 
     def post(self, url: str, **kwargs):
-        """Send a POST request, tracing it when enabled."""
-        response = self._session.post(url, **kwargs)
-        self._trace("POST", url, kwargs, response)
-        return response
+        """Send a POST request."""
+        return self._send("POST", self._session.post, url, kwargs)
+
+    def _send(self, method: str, send: Callable, url: str, kwargs: dict):
+        throttle_count = 1
+        while True:
+            response = send(url, **kwargs)
+            self._trace(method, url, kwargs, response)
+            if (
+                response.status_code != HTTP_TOO_MANY_REQUESTS
+                or throttle_count > self._throttle_backoff_count
+            ):
+                return response
+            _back_off(throttle_count, f"PI Web API {method} {url} rate limited")
+            throttle_count = throttle_count + 1
 
     def close(self) -> None:
         """Close the wrapped session."""
@@ -368,6 +399,7 @@ class PIAssetFramework:
             web_id_type=config.get("web_id_type", "Full"),
             retry_count=config.get("query_retry_count", 0),
             retry_delay=config.get("query_retry_delay", 1.0),
+            throttle_backoff_count=connection.throttle_backoff_count,
         )
 
         self._config = AFTemplateSourceConfiguration.from_data(config)
@@ -1165,7 +1197,11 @@ def _raise_for_transient_failure(result: dict) -> None:
         if batch_response["Status"] == HTTP_MULTI_STATUS:
             responses.extend(batch_response["Content"]["Items"])
         for response in responses:
-            if response["Status"] in TRANSIENT_STATUS_CODES:
+            if response["Status"] == HTTP_TOO_MANY_REQUESTS:
+                raise RateLimitedBatchRequestFailedException(
+                    f"{batch_id}: {_extract_error(response)}"
+                )
+            if response["Status"] == HTTP_SERVICE_UNAVAILABLE:
                 raise TransientBatchRequestFailedException(
                     f"{batch_id}: {_extract_error(response)}"
                 )
@@ -1179,8 +1215,16 @@ def _is_transient(err: Exception) -> bool:
     return (
         isinstance(err, HTTPError)
         and err.response is not None
-        and err.response.status_code in TRANSIENT_STATUS_CODES
+        and err.response.status_code == HTTP_SERVICE_UNAVAILABLE
     )
+
+
+def _back_off(throttle_count: int, reason: str) -> None:
+    """Sleep exponentially longer, with jitter so that clients sharing a rate limit spread out."""
+    backoff = min(2 ** (throttle_count - 1), MAX_THROTTLE_SLEEP_SECONDS)
+    sleep_seconds = backoff * random.uniform(0.5, 1.5)
+    logger.info("%s, sleeping for %.1f seconds", reason, sleep_seconds)
+    time.sleep(sleep_seconds)
 
 
 def _retry_transient[T](
@@ -1188,13 +1232,22 @@ def _retry_transient[T](
 ) -> T:
     """Call fn, retrying when PI Web API is rate limited, unavailable or times out.
 
+    Rate limited requests in a batch back off up to the throttle backoff count.
+    Other failures are retried up to the query retry count of the source.
+
     Search results are generated while paging through PI Web API,
     so the query retries of the source cannot retry them.
     """
     retries_left = request_properties.retry_count
+    throttle_count = 1
     while True:
         try:
             return fn()
+        except RateLimitedBatchRequestFailedException as err:
+            if throttle_count > request_properties.throttle_backoff_count:
+                raise
+            _back_off(throttle_count, f"PI Web API batch request rate limited: {err}")
+            throttle_count = throttle_count + 1
         except Exception as err:  # pylint: disable=broad-except
             if retries_left == 0 or not _is_transient(err):
                 raise

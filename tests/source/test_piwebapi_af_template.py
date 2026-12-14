@@ -2037,12 +2037,70 @@ def mocked_requests_rate_limited(*args, **kwargs):
     raise Exception(args[0])
 
 
+def mocked_requests_unavailable(*args, **kwargs):
+    if args[0] == f"{WEB_API_URI}batch":
+        return _error_response(503)
+    raise Exception(args[0])
+
+
 @pytest.mark.parametrize(
     "failure",
     [
         _error_response(429),
-        _error_response(503),
         MockResponse(_rate_limited_attributes_response(), 207),
+    ],
+)
+@patch("requests.Session.get", side_effect=mocked_requests_get)
+def test_search_backs_off_when_rate_limited(
+    _get, failure, throttle_sleeps: list[float]
+) -> None:
+    source = from_config({"database_uri": DATABASE_URI, "element_template": "Reactor"})
+    with patch(
+        "requests.Session.post",
+        side_effect=[failure, failure, MockResponse(BATCH_RESPONSE, 200)],
+    ) as post:
+        series_metadata = list(source.search(SeriesSearch("Test")))
+    assert len(series_metadata) == 10
+    assert post.call_count == 3
+    assert throttle_sleeps == [1, 2]
+
+
+@patch("requests.Session.post", side_effect=mocked_requests_rate_limited)
+def test_search_stops_backing_off(post, throttle_sleeps: list[float]) -> None:
+    source = from_config(
+        {
+            "database_uri": DATABASE_URI,
+            "element_template": "Reactor",
+            "throttle_backoff_count": 2,
+            "query_retry_count": 2,
+            "query_retry_delay": 0,
+        }
+    )
+    with pytest.raises(requests.HTTPError):
+        list(source.search(SeriesSearch("Test")))
+    assert post.call_count == 3
+    assert throttle_sleeps == [1, 2]
+
+
+@patch("requests.Session.post", side_effect=mocked_requests_rate_limited)
+def test_search_without_backoff(post, throttle_sleeps: list[float]) -> None:
+    source = from_config(
+        {
+            "database_uri": DATABASE_URI,
+            "element_template": "Reactor",
+            "throttle_backoff_count": 0,
+        }
+    )
+    with pytest.raises(requests.HTTPError):
+        list(source.search(SeriesSearch("Test")))
+    assert post.call_count == 1
+    assert throttle_sleeps == []
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        _error_response(503),
         requests.exceptions.ReadTimeout("timed out"),
         requests.exceptions.ConnectionError("connection reset"),
     ],
@@ -2066,7 +2124,7 @@ def test_search_retries_transient_failure(_get, failure) -> None:
     assert post.call_count == 2
 
 
-@patch("requests.Session.post", side_effect=mocked_requests_rate_limited)
+@patch("requests.Session.post", side_effect=mocked_requests_unavailable)
 def test_search_stops_retrying(post) -> None:
     source = from_config(
         {
@@ -2081,7 +2139,7 @@ def test_search_stops_retrying(post) -> None:
     assert post.call_count == 3
 
 
-@patch("requests.Session.post", side_effect=mocked_requests_rate_limited)
+@patch("requests.Session.post", side_effect=mocked_requests_unavailable)
 def test_search_without_retries(post) -> None:
     source = from_config(
         {
@@ -2129,7 +2187,9 @@ def test_search_retries_enumeration_values(_post) -> None:
     assert get.call_count == 2
 
 
-def test_search_element_paths_retries_rate_limited_element() -> None:
+def test_search_element_paths_retries_rate_limited_element(
+    throttle_sleeps: list[float],
+) -> None:
     def post(*args, **kwargs):
         response = _element_path_response(kwargs["json"], DATABASE_URI)
         if len(responses) == 0:
@@ -2143,8 +2203,6 @@ def test_search_element_paths_retries_rate_limited_element() -> None:
             "database_uri": DATABASE_URI,
             "element_paths": [PLANT_PATH],
             "attributes_as_fields": False,
-            "query_retry_count": 1,
-            "query_retry_delay": 0,
         }
     )
     with patch("requests.Session.post", side_effect=post):
@@ -2154,6 +2212,7 @@ def test_search_element_paths_retries_rate_limited_element() -> None:
         "Capacity",
     ]
     assert len(responses) == 2
+    assert throttle_sleeps == [1]
 
 
 SHARED_POINTS = {"A2_2": "A1_2"}

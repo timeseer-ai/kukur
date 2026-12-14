@@ -657,6 +657,82 @@ def test_search_without_point_attributes(_get) -> None:
     assert post.call_count == 0
 
 
+def _rate_limited_response() -> requests.Response:
+    response = requests.Response()
+    response.status_code = 429
+    return response
+
+
+def _rate_limited_first(count: int, respond):
+    calls = 0
+
+    def request(*args, **kwargs):
+        nonlocal calls
+        calls = calls + 1
+        if calls <= count:
+            return _rate_limited_response()
+        return respond(*args, **kwargs)
+
+    return request
+
+
+def test_search_backs_off_when_points_are_rate_limited(
+    throttle_sleeps: list[float],
+) -> None:
+    rate_limited_points = _rate_limited_first(1, mocked_requests_get_data_archive)
+
+    def get(*args, **kwargs):
+        if args[0] == "https://test_pi.net/points":
+            return rate_limited_points(*args, **kwargs)
+        return mocked_requests_get_data_archive(*args, **kwargs)
+
+    with patch("requests.Session.get", side_effect=get):
+        series = list(
+            from_config({"data_archive_uri": DATA_ARCHIVE_URI}).search(
+                SeriesSearch("Test")
+            )
+        )
+
+    assert len(series) == 2
+    assert throttle_sleeps == [1]
+
+
+@patch("requests.Session.get", side_effect=mocked_requests_get_data_archive)
+def test_search_backs_off_when_point_attributes_are_rate_limited(
+    _get, throttle_sleeps: list[float]
+) -> None:
+    with patch(
+        "requests.Session.post",
+        side_effect=_rate_limited_first(2, _mocked_requests_point_attributes(set())),
+    ) as post:
+        series = list(_point_attribute_source().search(SeriesSearch("Test")))
+
+    assert post.call_count == 3
+    assert throttle_sleeps == [1, 2]
+    assert series[0].get_field_by_name("pointsource") == "L"
+
+
+@patch("requests.Session.get", side_effect=mocked_requests_get_data_archive)
+def test_search_stops_backing_off_point_attributes(
+    _get, caplog, throttle_sleeps: list[float]
+) -> None:
+    with (
+        patch("requests.Session.post", return_value=_rate_limited_response()) as post,
+        caplog.at_level(logging.WARNING),
+    ):
+        series = list(
+            _point_attribute_source(throttle_backoff_count=2).search(
+                SeriesSearch("Test")
+            )
+        )
+
+    assert post.call_count == 3
+    assert throttle_sleeps == [1, 2]
+    assert len(series) == 2
+    assert series[0].get_field_by_name("pointsource") is None
+    assert "429" in caplog.text
+
+
 WEB_API_URI = "https://test_pi.net/piwebapi"
 POINTS_BY_WEB_ID = {
     point["WebId"]: point for point in [*SAMPLE_POINTS, TIMESTAMP_POINT]
