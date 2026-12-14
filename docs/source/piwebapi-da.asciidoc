@@ -15,6 +15,7 @@ point_attributes = [] # optional: PI Point attributes to return as metadata, suc
 web_id_type = "" # optional: identify series by their WebId of this type: one of Full, IDOnly, PathOnly
 verify_ssl = true
 timeout_seconds = 60 # The maximum time to wait for a response
+throttle_backoff_count = 5 # optional: the number of times to retry a rate limited request
 username = "" # optional: username for basic authentication
 password = "" # optional: password for basic authentication
 oidc_token_url = "" # optional: URL for OIDC token request
@@ -87,6 +88,11 @@ Setting `web_id_type` changes the tags, and thus the identity, of the series ret
 
 Increase `timeout_seconds` when responses could take longer than the already long 2 minutes.
 Use with `query_retry_count` and `query_retry_delay` to work around flaky connections.
+
+PI Web API rejects requests beyond its rate limit with status `429`.
+Kukur then backs off exponentially, waiting about 1, 2, 4, 8 and 16 seconds, before it sends the request again.
+`throttle_backoff_count` sets how many times, `5` by default.
+Set it to `0` to fail rate limited requests immediately.
 
 Set `verify_ssl` to `false` when PI Web API uses a self-signed certificate.
 
