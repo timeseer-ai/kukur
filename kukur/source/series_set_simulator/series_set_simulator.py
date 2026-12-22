@@ -3,7 +3,9 @@
 The control series switches between two levels, so a threshold segments it in active periods.
 Every other series follows white noise, a drift or a sine, picked at random.
 Every series is sampled on its own regular grid and loses samples in archival gaps.
-The number and the length of the gaps grow with a single severity parameter.
+A gap model sets the rate and the length of the gaps, how unevenly they spread over the series,
+and outages that remove data of many series of one series set at once.
+A recording model can keep only the samples a historian would archive.
 Data is deterministic: it only depends on the configuration and the requested time.
 """
 
@@ -11,6 +13,7 @@ Data is deterministic: it only depends on the configuration and the requested ti
 # SPDX-License-Identifier: Apache-2.0
 
 import base64
+import logging
 import math
 from collections.abc import Generator
 from dataclasses import dataclass
@@ -41,6 +44,8 @@ from kukur.metadata import fields
 
 SOURCE_TYPE = "series-set-simulator"
 
+logger = logging.getLogger(__name__)
+
 DAY_SECONDS = 86400
 DAY_MICROSECONDS = DAY_SECONDS * 1_000_000
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -61,30 +66,154 @@ SINE_PERIOD_SECONDS_MAX = 2 * DAY_SECONDS
 DRIFT_SEGMENT_SECONDS_MIN = 6 * 3600
 DRIFT_SEGMENT_SECONDS_MAX = 3 * DAY_SECONDS
 
-MAX_GAPS_PER_DAY = 6.0
-GAP_MULTIPLIER_MIN = 5.0
-GAP_MULTIPLIER_RANGE = 995.0
-GAP_MAX_SECONDS = 12 * 3600
+
+@dataclass(frozen=True)
+class GapLength:
+    """A log-normal gap length, capped at a maximum."""
+
+    median_minutes: float
+    spread: float
+    max_days: float
+
+    @classmethod
+    def from_data(cls, data: dict[str, Any], default: "GapLength") -> "GapLength":
+        """Read a gap length from the YAML data, taking what it leaves out from default."""
+        return cls(
+            median_minutes=float(data.get("medianMinutes", default.median_minutes)),
+            spread=float(data.get("spread", default.spread)),
+            max_days=float(data.get("maxDays", default.max_days)),
+        )
+
+    def validate(self, name: str):
+        """Raise InvalidSourceException when the length is out of range."""
+        if self.median_minutes <= 0:
+            raise InvalidSourceException(f"{name}.medianMinutes must be positive")
+        if self.spread < 0:
+            raise InvalidSourceException(f"{name}.spread must not be negative")
+        if self.max_days <= 0:
+            raise InvalidSourceException(f"{name}.maxDays must be positive")
+
+    @property
+    def max_us(self) -> int:
+        """The longest gap in microseconds."""
+        return int(self.max_days * DAY_MICROSECONDS)
+
+
+DEFAULT_GAP_LENGTH = GapLength(median_minutes=45, spread=0.6, max_days=35)
+DEFAULT_OUTAGE_LENGTH = GapLength(median_minutes=300, spread=1.8, max_days=35)
+
+
+@dataclass(frozen=True)
+class ElementOutages:
+    """Outages that remove data of many series of one series set at once."""
+
+    per_day: float = 0.06
+    series_share: float = 0.5
+    length: GapLength = DEFAULT_OUTAGE_LENGTH
+
+    @classmethod
+    def from_data(cls, data: dict[str, Any]) -> "ElementOutages":
+        """Read the outages from the YAML data, with defaults for what it leaves out."""
+        return cls(
+            per_day=float(data.get("perDay", cls.per_day)),
+            series_share=float(data.get("seriesShare", cls.series_share)),
+            length=GapLength.from_data(data.get("length", {}), DEFAULT_OUTAGE_LENGTH),
+        )
+
+    def validate(self):
+        """Raise InvalidSourceException when the outages are out of range."""
+        if self.per_day < 0:
+            raise InvalidSourceException(
+                "gaps.elementOutages.perDay must not be negative"
+            )
+        if not 0 < self.series_share <= 1:
+            raise InvalidSourceException(
+                "gaps.elementOutages.seriesShare must be in (0, 1]"
+            )
+        self.length.validate("gaps.elementOutages.length")
+
+
+@dataclass(frozen=True)
+class GapModel:
+    """Gaps with their own rate, length and spread over series."""
+
+    per_day: float = 0.33
+    series_skew: float = 0.3
+    length: GapLength = DEFAULT_GAP_LENGTH
+    element_outages: ElementOutages = ElementOutages()
+
+    @classmethod
+    def from_data(cls, data: dict[str, Any]) -> "GapModel":
+        """Read the gap model from the YAML data, with defaults for what it leaves out."""
+        return cls(
+            per_day=float(data.get("perDay", cls.per_day)),
+            series_skew=float(data.get("seriesSkew", cls.series_skew)),
+            length=GapLength.from_data(data.get("length", {}), DEFAULT_GAP_LENGTH),
+            element_outages=ElementOutages.from_data(data.get("elementOutages", {})),
+        )
+
+    def validate(self):
+        """Raise InvalidSourceException when the gap model is out of range."""
+        if self.per_day < 0:
+            raise InvalidSourceException("gaps.perDay must not be negative")
+        if self.series_skew <= 0:
+            raise InvalidSourceException("gaps.seriesSkew must be positive")
+        self.length.validate("gaps.length")
+        self.element_outages.validate()
+
+    @property
+    def look_back_days(self) -> int:
+        """Return how many days before a query a gap that reaches into it can start."""
+        longest = max(self.length.max_us, self.element_outages.length.max_us)
+        return -(-longest // DAY_MICROSECONDS)
+
+
+@dataclass(frozen=True)
+class RecordingModel:
+    """Keep a sample only when its value changed enough or when one is due."""
+
+    resolution: float
+    max_interval_seconds: float
+
+    @classmethod
+    def from_data(cls, data: dict[str, Any]) -> "RecordingModel":
+        """Read the recording model from the YAML data."""
+        return cls(
+            resolution=float(data["resolution"]),
+            max_interval_seconds=float(data["maxIntervalSeconds"]),
+        )
+
+    def validate(self):
+        """Raise InvalidSourceException when the recording model is out of range."""
+        if self.resolution <= 0:
+            raise InvalidSourceException("recording.resolution must be positive")
+        if self.max_interval_seconds <= 0:
+            raise InvalidSourceException(
+                "recording.maxIntervalSeconds must be positive"
+            )
 
 
 @dataclass(frozen=True)
 class SeriesSetSimulatorConfiguration:
-    """Configuration of a series set simulator.
-
-    Severity runs from 0.0 (no gaps) to 1.0 (frequent, long gaps).
-    """
+    """Configuration of a series set simulator."""
 
     seed: int
     series_sets: int
     series_per_set: int
     interval_seconds_min: float
     interval_seconds_max: float
-    severity: float
     control_attribute: str
+    gaps: GapModel = GapModel()
+    recording: RecordingModel | None = None
 
     @classmethod
     def from_data(cls, data: dict[str, Any]) -> "SeriesSetSimulatorConfiguration":
         """Read the configuration from the YAML data."""
+        if "severity" in data:
+            logger.warning(
+                "severity is no longer used by %s sources, the gap model applies",
+                SOURCE_TYPE,
+            )
         sampling_interval = data.get("samplingInterval", {})
         config = cls(
             seed=int(data.get("seed", 0)),
@@ -92,8 +221,13 @@ class SeriesSetSimulatorConfiguration:
             series_per_set=int(data["seriesPerSet"]),
             interval_seconds_min=float(sampling_interval["intervalSecondsMin"]),
             interval_seconds_max=float(sampling_interval["intervalSecondsMax"]),
-            severity=float(data.get("severity", 0.0)),
             control_attribute=str(data.get("controlAttribute", "active")),
+            gaps=GapModel.from_data(data.get("gaps", {})),
+            recording=(
+                RecordingModel.from_data(data["recording"])
+                if "recording" in data
+                else None
+            ),
         )
         config.validate()
         return config
@@ -108,8 +242,9 @@ class SeriesSetSimulatorConfiguration:
             raise InvalidSourceException(
                 "samplingInterval must satisfy 0 < intervalSecondsMin <= intervalSecondsMax"
             )
-        if not 0.0 <= self.severity <= 1.0:
-            raise InvalidSourceException("severity must be between 0 and 1")
+        self.gaps.validate()
+        if self.recording is not None:
+            self.recording.validate()
 
 
 def from_config(config: dict[str, Any]) -> "SeriesSetSimulatorSource":
@@ -138,7 +273,6 @@ class _SeriesParameters:
     sine_period_us: int
     sine_phase: float
     drift_segment_us: int
-    gap_weight: float
 
 
 class SeriesSetSimulatorSource:
@@ -195,21 +329,95 @@ class SeriesSetSimulatorSource:
             day_timestamps, day_values = self._generate_day(
                 element, attribute, parameters, day
             )
+            if self.__config.recording is not None:
+                recorded = self._recorded(
+                    self.__config.recording,
+                    attribute,
+                    parameters,
+                    day_timestamps,
+                    day_values,
+                )
+                day_timestamps = day_timestamps[recorded]
+                day_values = day_values[recorded]
             timestamps.append(day_timestamps)
             values.append(day_values)
         ts_us = np.concatenate(timestamps)
         value = np.concatenate(values)
 
         keep = (ts_us >= start_us) & (ts_us < end_us)
-        for gap_start, gap_end in self._gaps(
-            element,
-            attribute,
-            parameters,
-            first_day - 1,
-            last_day,
+        for gap_start, gap_end in self._all_gaps(
+            element, attribute, first_day, last_day
         ):
-            keep &= (ts_us <= gap_start) | (ts_us >= gap_end)
+            first_inside = np.searchsorted(ts_us, gap_start, side="right")
+            first_after = np.searchsorted(ts_us, gap_end, side="left")
+            keep[first_inside:first_after] = False
         return _to_table(ts_us[keep], value[keep])
+
+    def _all_gaps(
+        self, element: str, attribute: str, first_day: int, last_day: int
+    ) -> Generator[tuple[int, int], None, None]:
+        gap_model = self.__config.gaps
+        look_back_first_day = first_day - gap_model.look_back_days
+        yield from self._series_gaps(
+            element, attribute, gap_model, look_back_first_day, last_day
+        )
+        yield from self._element_outages(
+            element, attribute, gap_model.element_outages, look_back_first_day, last_day
+        )
+
+    def _series_gaps(
+        self,
+        element: str,
+        attribute: str,
+        gap_model: GapModel,
+        first_day: int,
+        last_day: int,
+    ) -> Generator[tuple[int, int], None, None]:
+        shape = gap_model.series_skew
+        per_day = gap_model.per_day * self._rng(element, attribute, "gap rate").gamma(
+            shape, 1 / shape
+        )
+        for day in range(first_day, last_day + 1):
+            rng = self._rng(element, attribute, "gap model", day)
+            count = rng.poisson(per_day)
+            yield from _gap_events(rng, day, count, gap_model.length)
+
+    def _element_outages(
+        self,
+        element: str,
+        attribute: str,
+        outages: ElementOutages,
+        first_day: int,
+        last_day: int,
+    ) -> Generator[tuple[int, int], None, None]:
+        for day in range(first_day, last_day + 1):
+            rng = self._rng(element, "element outages", day)
+            count = rng.poisson(outages.per_day)
+            for index, gap in enumerate(_gap_events(rng, day, count, outages.length)):
+                hit = self._rng(element, attribute, "element outage", day, index)
+                if hit.random() < outages.series_share:
+                    yield gap
+
+    def _recorded(
+        self,
+        recording: RecordingModel,
+        attribute: str,
+        parameters: _SeriesParameters,
+        timestamps: Any,
+        values: Any,
+    ) -> Any:
+        if len(timestamps) == 0:
+            return np.zeros(0, dtype=bool)
+        scale = (
+            ACTIVE_HIGH - ACTIVE_LOW
+            if attribute == self.__config.control_attribute
+            else parameters.scale
+        )
+        levels = np.floor(values / (recording.resolution * scale))
+        periods = timestamps // int(recording.max_interval_seconds * 1_000_000)
+        recorded = np.ones(len(timestamps), dtype=bool)
+        recorded[1:] = (levels[1:] != levels[:-1]) | (periods[1:] != periods[:-1])
+        return recorded
 
     def _get_metadata(self, selector: SeriesSelector) -> Metadata:
         metadata = Metadata(selector)
@@ -262,7 +470,6 @@ class SeriesSetSimulatorSource:
             drift_segment_us=int(
                 1e6 * rng.uniform(DRIFT_SEGMENT_SECONDS_MIN, DRIFT_SEGMENT_SECONDS_MAX)
             ),
-            gap_weight=rng.uniform(0, 2),
         )
 
     def _generate_day(
@@ -325,31 +532,6 @@ class SeriesSetSimulatorSource:
             return parameters.offset + parameters.scale * level
         return np.full(len(timestamps), parameters.offset)
 
-    def _gaps(
-        self,
-        element: str,
-        attribute: str,
-        parameters: _SeriesParameters,
-        first_day: int,
-        last_day: int,
-    ) -> Generator[tuple[int, int], None, None]:
-        severity = self.__config.severity
-        if severity == 0:
-            return
-        gaps_per_day = MAX_GAPS_PER_DAY * severity * parameters.gap_weight
-        multiplier_min = math.log(GAP_MULTIPLIER_MIN)
-        multiplier_max = math.log(GAP_MULTIPLIER_MIN + GAP_MULTIPLIER_RANGE * severity)
-        for day in range(first_day, last_day + 1):
-            rng = self._rng(element, attribute, "gaps", day)
-            count = rng.poisson(gaps_per_day)
-            starts = day * DAY_MICROSECONDS + rng.integers(0, DAY_MICROSECONDS, count)
-            multipliers = np.exp(rng.uniform(multiplier_min, multiplier_max, count))
-            durations = np.minimum(
-                multipliers * parameters.interval_us, GAP_MAX_SECONDS * 1_000_000
-            ).astype(np.int64)
-            for gap_start, duration in zip(starts, durations, strict=True):
-                yield int(gap_start), int(gap_start + duration)
-
     def _web_id(self, element: str, attribute: str) -> str:
         element_part = shake_256(f"{self.__config.seed}\x1f{element}".encode()).digest(
             48
@@ -366,6 +548,20 @@ class SeriesSetSimulatorSource:
         return np.random.default_rng(
             int.from_bytes(sha256(key.encode("utf-8")).digest()[:16], "little")
         )
+
+
+def _gap_events(
+    rng: Any, day: int, count: int, length: GapLength
+) -> Generator[tuple[int, int], None, None]:
+    starts = day * DAY_MICROSECONDS + rng.integers(0, DAY_MICROSECONDS, count)
+    durations = np.minimum(
+        np.exp(
+            rng.normal(math.log(length.median_minutes * 60e6), length.spread, count)
+        ),
+        length.max_us,
+    ).astype(np.int64)
+    for gap_start, duration in zip(starts, durations, strict=True):
+        yield int(gap_start), int(gap_start + duration)
 
 
 def _numbered(prefix: str, index: int, count: int) -> str:
