@@ -19,7 +19,6 @@ seriesPerSet: 20
 samplingInterval:
   intervalSecondsMin: 10
   intervalSecondsMax: 300
-severity: 0.3
 controlAttribute: active
 ```
 
@@ -41,16 +40,6 @@ Like a PI AF attribute, it also has an `__id__` tag that holds a 161-character, 
 `samplingInterval` bounds the sampling interval.
 Each series is sampled at its own fixed interval between `intervalSecondsMin` and `intervalSecondsMax`.
 
-`severity` (default `0`) sets the data quality, from `0` to `1`.
-Every series loses samples in archival gaps:
-
-- On average a series has `6 × severity` gaps per day.
-  Some series have more gaps than others.
-- A gap lasts between 5 and `5 + 995 × severity` times the sampling interval of the series,
-  with a maximum of 12 hours.
-
-A severity of `0` generates no gaps.
-
 The control series switches between two levels, `0` and `50`,
 with a jitter that has a standard deviation of `1`.
 It switches about 4 times per day,
@@ -66,3 +55,78 @@ Each series has its own scale, offset and noise.
 The description of a series names its function.
 
 Data is returned for the half-open interval `[start, end)`.
+
+=== Gaps
+
+Every series loses samples in archival gaps.
+An optional `gaps` block sets their rate, their length, how unevenly they spread over the series,
+and outages that hit many series of one element at once.
+Every key is optional; the values below are the defaults:
+
+```yaml
+gaps:
+  perDay: 0.33
+  seriesSkew: 0.3
+  length:
+    medianMinutes: 45
+    spread: 0.6
+    maxDays: 35
+  elementOutages:
+    perDay: 0.06
+    seriesShare: 0.5
+    length:
+      medianMinutes: 300
+      spread: 1.8
+      maxDays: 35
+```
+
+`perDay` is the average number of gaps of a series per day.
+
+`seriesSkew` spreads the gaps unevenly over the series:
+each series multiplies `perDay` by its own factor,
+drawn from a gamma distribution with this shape and an average of `1`.
+The lower the value, the more a few series hold most gaps.
+A high value, such as `1000`, gives every series about the same rate.
+
+`length` sets the length of a gap.
+Lengths follow a log-normal distribution with `medianMinutes` as median
+and `spread` as the standard deviation of the logarithm of the length.
+A gap lasts at most `maxDays` days.
+
+`elementOutages` removes data of many series of one element at once,
+such as a lost connection to a plant.
+Each element has `perDay` outages per day on average,
+and each outage hits a share `seriesShare` of the series of the element.
+`length` sets their length the same way.
+
+Set both `perDay` values to `0` to generate no gaps.
+
+Gaps can start before the requested period and reach into it.
+The same series returns the same data for every period that contains it.
+
+The defaults give about 0.24 gaps of 30 minutes or more per series per day, on about 90% of the series,
+with a median length of about an hour and some outages that last days.
+
+Earlier versions set the gaps with a single `severity` key.
+It is no longer used: a configuration that still has it logs a warning and gets the gap model above.
+
+=== Recording
+
+An optional `recording` block keeps only the samples a historian would archive,
+instead of every sample of the regular grid:
+
+```yaml
+recording:
+  resolution: 0.05
+  maxIntervalSeconds: 600
+```
+
+A sample is kept when its value moves to another step of `resolution` times the scale of the series,
+or when it is the first sample of an epoch-aligned period of `maxIntervalSeconds`,
+or when it is the first sample of a UTC day.
+Noisy series therefore keep most samples and smooth series keep few.
+The steps of the control series are `resolution` times `50`.
+
+Without a `recording` block, every sample of the grid is kept.
+
+Gaps remove samples after recording.
