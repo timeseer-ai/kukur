@@ -25,6 +25,7 @@ Valid values are:
 - `adodb`
 - `arrows`
 - `azure-data-explorer`
+- `canary`
 - `cognite`
 - `cratedb`
 - `csv`
@@ -56,6 +57,7 @@ endif::sources[]
 Valid values are:
 
 - `adodb`
+- `canary`
 - `cognite`
 - `cratedb`
 - `csv`

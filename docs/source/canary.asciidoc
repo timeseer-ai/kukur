@@ -1,0 +1,144 @@
+// SPDX-FileCopyrightText: 2026 Timeseer.AI
+// SPDX-License-Identifier: Apache-2.0
+
+== Canary
+
+Sources with `type = "canary"` read the tags of a https://canarylabs.com/[Canary] historian using the https://readapi.canarylabs.com/[Views Read API].
+
+```toml
+[source.<name>]
+type = "canary"
+url = "https://<canary server>:55236"
+api_token = "<api token>"
+path = "" # optional: only read the tags below this view or branch
+search = "" # optional: only read the tags that contain this text
+tag_properties = [] # optional: tag properties to return as metadata, such as "Sample Interval"
+plot_raw_max_seconds = 86400 # optional: return raw values for plots of shorter ranges
+ca_certificate = "" # optional: PEM file with the certificate of the Views service or its CA
+verify_ssl = true # optional: verify the TLS certificate of the server
+timeout_seconds = 60 # optional: the maximum time to wait for a response
+proxy = "" # optional: connect using a proxy server
+```
+
+`url` is required.
+
+`url` is the URL of the Views service, for example `https://canary.example.org:55236`.
+
+Use `query_retry_count` and `query_retry_delay` to work around flaky connections.
+
+Each tag is a time series.
+The full path of the tag is the `series name`, for example `Plant.Area1.Temperature`.
+
+`path` limits the tags to the tags below a view or a branch of a view, for example `Plant.Area1`.
+When it is not set, the tags of all views are read.
+The same tag can appear in several views, so set `path` to the view that users know.
+
+`search` limits the tags to the tags that contain the text.
+
+Tags in `{Diagnostics}` branches are not returned, unless `path` contains `{Diagnostics}`.
+
+=== Authentication
+
+The source authenticates using an API token.
+Create the token in Canary Admin under Identity, Security, API Tokens.
+The user of the token needs read access to the views.
+
+API tokens are available in Canary 24 and later.
+Without `api_token`, the source connects anonymously.
+
+The source sends the token in every request.
+Use an `https` URL to keep the token secret.
+
+=== Metadata
+
+- `description` is the `Description` property of the tag.
+- `unit` is the first of the `Units`, `Engineering Units` and `Eng Units` properties of the tag that is not empty.
+- `functional lower limit` and `functional upper limit` are the `Low Limit` and `High Limit` properties of the tag.
+When the tag has neither, they are the `Default Low Scale` and `Default High Scale` properties.
+
+Properties that are not numbers do not set a limit.
+
+When Canary returns an error for the properties of tags, those tags are returned without metadata.
+The log contains a warning.
+
+`tag_properties` sets metadata fields to the value of properties of the tag.
+The metadata field has the name of the property, as written in the configuration.
+`tag_properties` cannot set the metadata fields of Kukur, such as `description`.
+
+For example,
+this sets the `Sample Interval` metadata field:
+
+```toml
+tag_properties = ["Sample Interval"]
+```
+
+A tag that does not have a property leaves the metadata field empty.
+
+=== Data
+
+Numeric values are returned as numbers.
+Boolean values are returned as `1` for true and `0` for false.
+Text values that contain a number are converted to that number.
+Other text values are skipped.
+The log contains a warning with the number of skipped values.
+
+Canary returns timestamps with a precision of 100 nanoseconds.
+They are truncated to microseconds.
+
+=== Quality
+
+The `quality` column contains the quality codes of Canary, for example `192` for `Good`.
+
+A Canary quality code contains the OPC quality in its low byte and Canary flags in its high byte.
+For example, `16576` (`0x40C0`) is a `Good` value that was modified.
+
+Values with a good OPC quality, from `192` to `255` in the low byte, are good, unless they have the `No Data` flag (`0x8000`).
+
+Canary quality codes are 16-bit numbers, but Kukur returns quality codes as 16-bit signed numbers.
+Codes of 32768 and higher are returned as the code minus 65536.
+For example, `No Data` (32768) is returned as `-32768`.
+
+Configure a `quality_mapping` to change which codes are good:
+
+```toml
+[source.Canary]
+type = "canary"
+url = "https://canary.example.org:55236"
+api_token = "<api token>"
+quality_mapping = "canary"
+
+[quality_mapping.canary]
+GOOD = [192]
+```
+
+A `quality_mapping` without `GOOD` codes keeps the good codes of Canary.
+Use it to add display values only.
+
+=== Plots
+
+Plots of ranges up to `plot_raw_max_seconds` contain raw values.
+The default is one day.
+
+Plots of longer ranges contain the minimum and the maximum value of each interval, at the time they occurred.
+The source uses the `MinimumActualTime` and `MaximumActualTime` aggregates of Canary.
+When Canary cannot calculate these aggregates for a tag, for example for tags that contain text, the plot contains the raw values.
+Canary reports this with the `Errors` or `NoLicense` status.
+Other statuses, such as `ClientConnectionUnavailable`, fail the plot query.
+
+=== Certificates
+
+The Views service often uses a self-signed certificate.
+Set `ca_certificate` to a PEM file that contains this certificate, or the certificate of the certificate authority that issued it.
+Only the certificates in this file are trusted.
+
+=== Example
+
+This defines a `canary` source for the tags in the `Plant` view:
+
+```toml
+[source.Canary]
+type = "canary"
+url = "https://canary.example.org:55236"
+api_token = "<api token>"
+path = "Plant"
+```

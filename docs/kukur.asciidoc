@@ -86,6 +86,7 @@ Kukur supports "extras" at install time.
 Use these to install requirements for the given source.
 
 - `[adodb]` for connections to ADODB and OLEDB data sources
+- `[canary]` for connections to Canary historians
 - `[cognite]` for connections to Cognite Data Fusion
 - `[cratedb]` for connections to CrateDB
 - `[datafusion]` for connections using Apache Arrow DataFusion
@@ -764,6 +765,8 @@ include::./source/arrows.asciidoc[leveloffset=+1]
 include::./source/feather.asciidoc[leveloffset=+1]
 
 include::./source/parquet.asciidoc[leveloffset=+1]
+
+include::./source/canary.asciidoc[leveloffset=+1]
 
 include::./source/cognite.asciidoc[leveloffset=+1]
 

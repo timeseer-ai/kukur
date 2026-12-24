@@ -28,6 +28,7 @@ from kukur.source import (
     adodb,
     arrows,
     azure_data_explorer,
+    canary,
     cognite,
     cratedb,
     csv,
@@ -70,6 +71,7 @@ logger = logging.getLogger(__name__)
 _FACTORY: dict[str, Callable[..., SourceProtocol]] = {
     "adodb": adodb.from_config,
     "arrows": arrows.from_config,
+    "canary": canary.from_config,
     "cognite": cognite.from_config,
     "cratedb": cratedb.from_config,
     "csv": csv.from_config,
