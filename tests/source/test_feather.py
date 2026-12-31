@@ -6,11 +6,14 @@
 from datetime import timedelta
 
 import pyarrow as pa
+import pytest
 from dateutil.parser import parse as parse_date
 
 import kukur.config
 from kukur import SeriesSearch, SeriesSelector, Source, quality
+from kukur.exceptions import InvalidSourceException
 from kukur.source import SourceFactory
+from kukur.source.feather.feather import from_config
 
 START_DATE = parse_date("2020-01-01T00:00:00Z")
 END_DATE = parse_date("2020-11-01T00:00:00Z")
@@ -244,6 +247,36 @@ def test_row_data_timezone_timestamp_naive_string_microseconds():
     start_date = table["ts"][0].as_py()
     assert start_date == START_DATE
     assert start_date.utcoffset() == timedelta(0)
+
+
+def test_row_tags_require_mapped_names() -> None:
+    config = {
+        "path": "tests/test_data/feather/row-tags.feather",
+        "format": "row",
+        "tag_columns": ["location", "Plant"],
+        "column_mapping": {"plant": "Plant", "ts": "date", "value": "Value"},
+    }
+    with pytest.raises(InvalidSourceException, match="Plant.*plant"):
+        from_config(config, quality.QualityMapper())
+
+
+def test_row_tag_can_be_an_explicit_mapping_target() -> None:
+    source = from_config(
+        {
+            "path": "tests/test_data/feather/row-tags.feather",
+            "tag_columns": ["Plant", "location"],
+            "column_mapping": {
+                "Plant": "location",
+                "location": "Plant",
+                "ts": "date",
+                "value": "Value",
+            },
+        },
+        quality.QualityMapper(),
+    )
+    assert SeriesSelector("example", {"Plant": "Antwerp", "location": "P1"}) in list(
+        source.search(SeriesSearch("example"))
+    )
 
 
 def test_row_tags_search():
