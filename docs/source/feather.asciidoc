@@ -50,6 +50,10 @@ This is done by setting the `column_mapping` option for the source.
 as the directory data model uses the feather file names as the
 series names.
 
+For row data, use the mapped names in `tag_columns`.
+For example, the mapping above uses `tag_columns = ["series name"]`
+for the source column `name`.
+
 `quality` mapping is optional.
 
 === Custom datetime format

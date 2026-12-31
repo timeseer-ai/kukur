@@ -80,6 +80,17 @@ class BaseArrowSourceOptions:
             data.get("path_encoding"),
         )
 
+        if data_format == "row":
+            for target, original in options.column_mapping.items():
+                if (
+                    original in options.tag_columns
+                    and original not in options.column_mapping
+                ):
+                    raise InvalidSourceException(
+                        f'Column "{original}" is mapped to "{target}". '
+                        "Use the mapped name in tag_columns."
+                    )
+
         if data_format == "dir":
             options.partitions = [
                 SourcePartition.from_data(partition)
